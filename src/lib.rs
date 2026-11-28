@@ -1,4 +1,5 @@
-use axum::extract::Query;
+use axum::extract::{Query, RawBody};
+use axum::body::HttpBody;
 pub use axum::{
     extract::{Extension, Path},
     http::{header, Response, StatusCode},
@@ -147,6 +148,35 @@ pub struct Config {
     // mounts in `local_storages` are intentionally NOT consulted. If unset, falls back to
     // checking all `local_storages` (which may misfire on cross-mounts). e.g. "/mnt/st1/var/www"
     pub media_serving_dir: Option<String>,
+    // Largest body PUT /upload and /media accept, and largest blob PUT /mirror fetches, in bytes.
+    // Default: 10 GiB.
+    pub max_upload_bytes: Option<u64>,
+    // Upper bound for the body bytes of all PUT requests in flight at one time (received bodies and
+    // mirrored blobs; they sit in temp files under `tempdir` until their request ends). A request
+    // takes its share when it is accepted, by its Content-Length, or piece by piece when it has none;
+    // one that finds no room waits a few seconds and is then answered 503 with Retry-After.
+    // Default: 8 GiB; never less than max_upload_bytes, so that one upload of the maximum size
+    // always fits.
+    pub max_inflight_upload_bytes: Option<u64>,
+}
+
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10*1024*1024*1024;
+pub const DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES: u64 = 8*1024*1024*1024;
+// the body of PUT /mirror is a small JSON object
+pub const MAX_MIRROR_REQUEST_BYTES: u64 = 64*1024;
+// how long a request waits for room in the in-flight budget, and the Retry-After of its 503
+pub const INFLIGHT_WAIT_SECS: u64 = 5;
+// how long the rest of a request body is read and thrown away after an answer that did not wait for it
+pub const DISCARD_BODY_SECS: u64 = 5;
+
+impl Config {
+    pub fn max_upload_bytes(&self) -> u64 {
+        self.max_upload_bytes.unwrap_or(DEFAULT_MAX_UPLOAD_BYTES)
+    }
+
+    pub fn max_inflight_upload_bytes(&self) -> u64 {
+        self.max_inflight_upload_bytes.unwrap_or(DEFAULT_MAX_INFLIGHT_UPLOAD_BYTES).max(self.max_upload_bytes())
+    }
 }
 
 #[derive(Debug,Clone)]
@@ -158,6 +188,66 @@ pub struct State {
     pub ffmpeg_path: OsString,
     pub cache: Arc<DashMap<Vec<u8>, Option<Upload>>>,
     pub hostname: String,
+    pub inflight_upload_bytes: Arc<InflightBudget>,
+}
+
+// The process-wide budget of Config::max_inflight_upload_bytes, in permits of INFLIGHT_UNIT bytes.
+#[derive(Debug)]
+pub struct InflightBudget {
+    permits: tokio::sync::Semaphore,
+    wait: Duration,
+}
+
+pub const INFLIGHT_UNIT: u64 = 1024;
+
+impl InflightBudget {
+    pub fn new(bytes: u64, wait: Duration) -> Self {
+        let permits = bytes.div_ceil(INFLIGHT_UNIT).min(u32::MAX as u64) as usize;
+        InflightBudget { permits: tokio::sync::Semaphore::new(permits), wait }
+    }
+}
+
+// What one request holds of the budget; given back when the request ends, whichever way (drop).
+pub struct InflightBytes {
+    budget: Arc<InflightBudget>,
+    held: u64,      // permits
+    received: u64,  // bytes
+}
+
+impl InflightBytes {
+    pub fn new(state: &State) -> Self {
+        InflightBytes { budget: state.inflight_upload_bytes.clone(), held: 0, received: 0 }
+    }
+
+    // Room for a body of `bytes` in all, taken before any of it is read (its announced length): the
+    // requests that are let in can then finish, and one that cannot be let in learns it before it
+    // sends its body.
+    pub async fn reserve(&mut self, bytes: u64) -> Result<(), (StatusCode, String)> {
+        let permits = bytes.div_ceil(INFLIGHT_UNIT);
+        if permits > self.held {
+            let more = (permits - self.held).min(u32::MAX as u64) as u32;
+            match tokio::time::timeout(self.budget.wait, self.budget.permits.acquire_many(more)).await {
+                Ok(Ok(permit)) => {
+                    permit.forget();
+                    self.held += more as u64;
+                }
+                _ => return Err((StatusCode::SERVICE_UNAVAILABLE, "too many uploads in progress, try again later".to_string())),
+            }
+        }
+        Ok(())
+    }
+
+    // `bytes` more of the body have arrived: room for them, unless it was reserved before.
+    pub async fn received(&mut self, bytes: u64) -> Result<(), (StatusCode, String)> {
+        self.received += bytes;
+        self.reserve(self.received).await
+    }
+}
+
+impl Drop for InflightBytes {
+    fn drop(&mut self) {
+        self.budget.permits.add_permits(self.held as usize);
+    }
 }
 
 use std::future::Future;
@@ -193,6 +283,7 @@ where
         ffmpeg_path:   get_program_path("ffmpeg").await,
         cache: Arc::new(DashMap::new()),
         hostname: hostname::get()?.to_string_lossy().into_owned(),
+        inflight_upload_bytes: Arc::new(InflightBudget::new(config.max_inflight_upload_bytes(), Duration::from_secs(INFLIGHT_WAIT_SECS))),
     };
 
     my_main(config, state, cli).await
@@ -342,6 +433,42 @@ pub async fn check_action(
     }
 
     Ok(event)
+}
+
+// The part of check_action that needs the hash of the blob, for a request whose blob arrives after
+// its authorization was checked (PUT: check_action with no hash before the body is read, this once
+// the hash is known): an `x` tag of the verified auth event must name the hash, and the blob must
+// not be blocked. Same answers as check_action gives for these.
+pub async fn check_x_tag(
+    event: &Event,
+    x_tag_hash: &Vec<u8>,
+    state: &State,
+) -> Result<(), (StatusCode, String)> {
+    let mut x_tag_ok = false;
+
+    for tag in event.tags.iter() {
+        let fields = tag.clone().to_vec();
+        if fields.len() < 2 {
+            continue;
+        }
+        if fields[0].as_str() == "x" {
+            let x = hex::decode(&fields[1])
+                .map_log_err((StatusCode::BAD_REQUEST, "invalid x tag".to_string()))?;
+            if x.as_slice() == x_tag_hash {
+                x_tag_ok = true;
+            }
+        }
+    }
+
+    if !x_tag_ok {
+        return Err((StatusCode::UNAUTHORIZED, "invalid x tag".to_string()));
+    }
+
+    if is_blob_blocked(state, x_tag_hash).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()))? {
+        return Err((StatusCode::UNAUTHORIZED, "blob is blocked".to_string()));
+    }
+
+    Ok(())
 }
 
 pub fn make_response(
@@ -623,21 +750,25 @@ pub async fn put_handler(
     Extension(config): Extension<Config>,
     Extension(state): Extension<State>,
     Path(path): Path<String>,
-    data: Bytes
+    RawBody(mut body): RawBody
 ) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
+    // bytes of the request body that were read for the answer (0: answered without reading it)
+    let mut size: u64 = 0;
+
     let r = put_handler_(
         &headers,
         &config,
         &state,
         &path,
-        &data
+        &mut body,
+        &mut size
     ).await;
 
     let request_headers: HashMap<String, String> = headers.iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
         .collect();
 
-    match r {
+    let r = match r {
         Ok((r, e)) => {
             let response_headers: HashMap<String, String> = r.headers().iter()
                 .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
@@ -646,7 +777,7 @@ pub async fn put_handler(
             let _ = insert_log(&state, "blossom.put_handler", &json!({
                 "request_headers": request_headers,
                 "path": path,
-                "size": data.len(),
+                "size": size,
                 "auth_event": json!(e),
 
                 "response_status": r.status().as_u16(),
@@ -659,39 +790,116 @@ pub async fn put_handler(
             let _ = insert_log(&state, "blossom.put_handler", &json!({
                 "request_headers": request_headers,
                 "path": path,
-                "size": data.len(),
+                "size": size,
 
                 "response_status": status.as_u16(),
                 "error_msg": msg,
             })).await;
-            Err((status, msg))
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                // no room in the in-flight budget: tell the client when to come back
+                Ok(Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .header(header::RETRY_AFTER, INFLIGHT_WAIT_SECS)
+                    .body(axum::body::Body::from(msg))
+                    .unwrap())
+            } else {
+                Err((status, msg))
+            }
         }
-    }
+    };
+
+    discard_rest_of_body(&headers, body);
+    r
 }
 
+// For a request that was answered without (all of) its body: what still arrives of the body is read
+// and thrown away for a few seconds after the answer; nothing of it is kept, and the answer does not
+// wait for it. Otherwise the connection is closed with unread data on it, and a reverse proxy that
+// is still sending the body gets a broken pipe and gives its client a 502 in place of the answer.
+fn discard_rest_of_body(headers: &axum::http::HeaderMap, mut body: axum::body::Body) {
+    // a client that asked first (Expect: 100-continue) has sent nothing, and reading would tell it to
+    if body.is_end_stream() || headers.contains_key(header::EXPECT) {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(DISCARD_BODY_SECS), async {
+            while let Some(Ok(_)) = body.data().await {}
+        }).await;
+    });
+}
+
+fn body_too_large(max: u64) -> (StatusCode, String) {
+    (StatusCode::PAYLOAD_TOO_LARGE, format!("larger than the maximum of {max} bytes"))
+}
+
+// `size` is set to the number of bytes of the request body that were read.
 pub async fn put_handler_(
     headers: &axum::http::HeaderMap,
     config: &Config,
     state: &State,
     path: &String,
-    data: &Bytes,
+    body: &mut axum::body::Body,
+    size: &mut u64,
 ) -> Result<(Response<axum::body::Body>, Event), (StatusCode, String)> {
-    log!("PUT {path}: got {} bytes | {}", data.len(), get_user_agent(&headers));
+    if path != "mirror" && path != "upload" && path != "media" {
+        log!("PUT {path}: not found, body not read | {}", get_user_agent(&headers));
+        return Err((StatusCode::NOT_FOUND, "not found".to_string()));
+    }
+
+    #[cfg(not(feature = "media-processing"))]
+    if path == "media" {
+        return Err((StatusCode::BAD_REQUEST, "media upload is not supported".to_string()));
+    }
+
+    // Nothing of the body is read before the authorization is known to be good: everything of it
+    // that does not need the blob (signature, kind, action, expiration, blocked pubkey) is checked
+    // here; its x tag is compared with the blob's hash once that is known (check_x_tag).
+    let e = match check_action(&headers, "upload", None, &state).await {
+        Ok(e) => e,
+        Err((status, msg)) => {
+            log!("PUT {path}: {msg}, body not read | {}", get_user_agent(&headers));
+            return Err((status, msg));
+        }
+    };
+
+    let max_body = if path == "mirror" { MAX_MIRROR_REQUEST_BYTES } else { config.max_upload_bytes() };
+    let content_length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if let Some(content_length) = content_length {
+        if content_length > max_body {
+            log!("PUT {path}: body of {content_length} bytes is over the limit of {max_body}, not read | {}", get_user_agent(&headers));
+            return Err(body_too_large(max_body));
+        }
+    }
+
+    let mut inflight = InflightBytes::new(state);
 
     if path == "mirror" {
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.map_log_err((StatusCode::BAD_REQUEST, "error reading the request body".to_string()))?;
+            if (data.len() + chunk.len()) as u64 > max_body {
+                log!("PUT {path}: body is over the limit of {max_body} | {}", get_user_agent(&headers));
+                return Err(body_too_large(max_body));
+            }
+            data.extend_from_slice(&chunk);
+            *size = data.len() as u64;
+        }
+        log!("PUT {path}: got {} bytes | {}", data.len(), get_user_agent(&headers));
+
         let req = serde_json::from_slice::<Value>(&data).map_log_err((StatusCode::BAD_REQUEST, "invalid json".to_string()))?;
         let url = req.get("url").ok_or((StatusCode::BAD_REQUEST, "missing url".to_string()))?.as_str().ok_or((StatusCode::BAD_REQUEST, "invalid url".to_string()))?;
         let parsed_url = reqwest::Url::parse(&url).map_log_err((StatusCode::BAD_REQUEST, "invalid url".to_string()))?;
         let sha256 = parse_sha256_from_path(parsed_url.path())?;
-        let e = check_action(&headers, "upload", Some(sha256.clone()), &state).await?;
+        check_x_tag(&e, &sha256, &state).await?;
         log!("PUT {} pubkey: {}", hex::encode(&sha256), e.pubkey.to_hex());
 
-        let data = download(url, &config).await.map_log_err((StatusCode::BAD_REQUEST, "download error".to_string()))?;
-        let (r, burl) = import_blob(&e, &data.to_vec(), &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
+        let blob = download(url, &config, &mut inflight).await?;
+        let (r, burl) = import_blob(&e, &blob, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
 
         #[cfg(feature = "media-processing")]
         {
-            let _nid = schedule_media_processing(&config, &state, e.pubkey, data, sha256, burl).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "scheduling media processing failed".to_string()))?;
+            let _nid = schedule_media_processing(&config, &state, e.pubkey, &blob, sha256, burl).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "scheduling media processing failed".to_string()))?;
             // wait_processing_node(&config, nid).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "wait_processing_node failed".to_string()))?;
         }
 
@@ -699,42 +907,58 @@ pub async fn put_handler_(
                 serde_json::to_string(&r).map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "json error".to_string()))?.as_str(), 
                 vec![]), e))
 
-    } else if path == "upload" || path == "media" {
-        #[cfg(not(feature = "media-processing"))]
-        if path == "media" {
-            return Err((StatusCode::BAD_REQUEST, "media upload is not supported".to_string()));
+    } else {
+        if let Some(content_length) = content_length {
+            if let Err((status, msg)) = inflight.reserve(content_length).await {
+                log!("PUT {path}: {msg}, body of {content_length} bytes not read | {}", get_user_agent(&headers));
+                return Err((status, msg));
+            }
         }
 
-        let data = data.to_vec();
-        // let sha256 = sha2::Sha256::digest(&data).to_vec();
-        let sha256 = get_sha256(&data).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "sha256 error".to_string()))?;
+        // the body goes to a temp file, hashed while it arrives
+        let mut writer = BlobWriter::new(&config).await?;
+        while let Some(chunk) = body.data().await {
+            let r = match chunk.map_log_err((StatusCode::BAD_REQUEST, "error reading the request body".to_string())) {
+                Ok(chunk) => writer.write(&chunk, max_body, &mut inflight).await,
+                Err(err) => Err(err),
+            };
+            *size = writer.size;
+            if let Err((status, msg)) = r {
+                log!("PUT {path}: {msg}, after {size} bytes of the body | {}", get_user_agent(&headers));
+                return Err((status, msg));
+            }
+        }
+        let blob = writer.finish().await?;
+        log!("PUT {path}: got {} bytes | {}", blob.size, get_user_agent(&headers));
+
+        let sha256 = blob.sha256.clone();
         let sha256_hex = hex::encode(&sha256);
-        let e = check_action(&headers, "upload", Some(sha256.clone()), &state).await?;
+        check_x_tag(&e, &sha256, &state).await?;
         log!("PUT {} pubkey: {}", sha256_hex, e.pubkey.to_hex());
 
-        let data = if path == "media" {
-            let data2 = strip_metadata_2(&config, &state, data, false).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "metadata stripping error".to_string()))?;
-            let sha256_2 = get_sha256(&data2).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "sha256 error".to_string()))?;
+        let blob = if path == "media" {
+            let file2 = strip_metadata_file(&config, &state, blob.file, false).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "metadata stripping error".to_string()))?;
+            let blob2 = BlobFile::of(file2).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "sha256 error".to_string()))?;
             sqlx::query!(r#"INSERT INTO media_metadata_stripping VALUES ($1, $2, now(), $3)"#, 
                 &sha256,
-                &sha256_2,
+                &blob2.sha256,
                 json!({"mod": "primal_blossom_server", "func": "put_handler", "pubkey": e.pubkey.to_hex()})
             ).execute(&state.cache_pool).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()))?;
-            data2
+            blob2
         } else {
-            data
+            blob
         };
 
-        let content_type = parse_mimetype(&config, &data).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "parsing mimetype failed".to_string()))?;
+        let content_type = parse_mimetype_file(&blob.file.path).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "parsing mimetype failed".to_string()))?;
         if REJECTED_MIMETYPES.contains(content_type.as_str()) {
             return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("upload rejected: unsupported media type {content_type}")));
         }
 
-        let (r, burl) = import_blob(&e, &data, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
+        let (r, burl) = import_blob(&e, &blob, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
 
         #[cfg(feature = "media-processing")]
         {
-            let _nid = schedule_media_processing(&config, &state, e.pubkey, data, sha256, burl).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "scheduling media processing failed".to_string()))?;
+            let _nid = schedule_media_processing(&config, &state, e.pubkey, &blob, sha256, burl).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "scheduling media processing failed".to_string()))?;
             // wait_processing_node(&config, nid).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "wait_processing_node failed".to_string()))?;
         }
 
@@ -742,14 +966,113 @@ pub async fn put_handler_(
                 serde_json::to_string(&r).map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "json error".to_string()))?.as_str(), 
                 vec![]), e);
         Ok(res)
-    } else {
-        Err((StatusCode::NOT_FOUND, "not found".to_string()))
     }
 }
 
-pub async fn import_blob(e: &Event, data: &Vec<u8>, config: &Config, state: &State) -> Result<(Value, String), String> {
-    // let sha256 = sha2::Sha256::digest(&data).to_vec();
-    let sha256 = get_sha256(data).await?;
+// A blob in a temp file under `tempdir` (removed when this is dropped), with the size and the
+// sha256 of its content.
+pub struct BlobFile {
+    file: TempFile,
+    pub size: u64,
+    pub sha256: Vec<u8>,
+}
+
+impl BlobFile {
+    // of a file something else wrote (a media tool)
+    async fn of(file: TempFile) -> Result<Self, std::io::Error> {
+        let (sha256, size) = hash_file(&file.path, None).await?;
+        Ok(BlobFile { file, size, sha256 })
+    }
+}
+
+// Takes a blob chunk by chunk into a temp file, hashing it on the way, so that a blob of any size
+// costs this process one chunk of memory.
+struct BlobWriter {
+    file: TempFile,
+    f: tokio::fs::File,
+    hasher: sha2::Sha256,
+    size: u64,
+}
+
+impl BlobWriter {
+    async fn new(config: &Config) -> Result<Self, (StatusCode, String)> {
+        let file = TempFile::new(config);
+        let f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&file.path)
+            .await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "temp file error".to_string()))?;
+        Ok(BlobWriter { file, f, hasher: sha2::Sha256::new(), size: 0 })
+    }
+
+    // 413 when the blob would grow over `max`, 503 when the in-flight budget has no room for the chunk
+    async fn write(&mut self, chunk: &[u8], max: u64, inflight: &mut InflightBytes) -> Result<(), (StatusCode, String)> {
+        if self.size + chunk.len() as u64 > max {
+            return Err(body_too_large(max));
+        }
+        inflight.received(chunk.len() as u64).await?;
+        self.hasher.update(chunk);
+        self.f.write_all(chunk).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "temp file error".to_string()))?;
+        self.size += chunk.len() as u64;
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<BlobFile, (StatusCode, String)> {
+        let BlobWriter { file, mut f, hasher, size } = self;
+        f.flush().await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "temp file error".to_string()))?;
+        Ok(BlobFile { file, size, sha256: hasher.finalize().to_vec() })
+    }
+}
+
+// Read a file in 1 MiB steps: its sha256 and size; with `copy_to`, also written there (created or
+// truncated, as write_to_file does).
+async fn hash_file(path: &String, copy_to: Option<&String>) -> Result<(Vec<u8>, u64), std::io::Error> {
+    let path = path.clone();
+    let copy_to = copy_to.cloned();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut r = std::fs::File::open(&path)?;
+        let mut w = match &copy_to {
+            Some(copy_to) => Some(std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(copy_to)?),
+            None => None,
+        };
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1024*1024];
+        let mut size = 0u64;
+        loop {
+            let n = match r.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            hasher.update(&buf[..n]);
+            if let Some(w) = w.as_mut() {
+                w.write_all(&buf[..n])?;
+            }
+            size += n as u64;
+        }
+        if let Some(w) = w.as_mut() {
+            w.flush()?;
+        }
+        Ok((hasher.finalize().to_vec(), size))
+    }).await.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+}
+
+// Copy a blob's file to `path`; an error (and no file) unless what was written there has the
+// blob's size and sha256.
+async fn copy_blob(blob: &BlobFile, path: &String) -> Result<(), std::io::Error> {
+    let (sha256, size) = hash_file(&blob.file.path, Some(path)).await?;
+    if size != blob.size || sha256 != blob.sha256 {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the copy does not have the blob's size and sha256"));
+    }
+    Ok(())
+}
+
+pub async fn import_blob(e: &Event, blob: &BlobFile, config: &Config, state: &State) -> Result<(Value, String), String> {
+    let sha256 = blob.sha256.clone();
     let sha256_hex = hex::encode(&sha256);
     log!("import_blob: sha256: {sha256_hex}");
 
@@ -757,8 +1080,8 @@ pub async fn import_blob(e: &Event, data: &Vec<u8>, config: &Config, state: &Sta
         return Err("blob blocked".to_string());
     }
     
-    let size = data.len() as i64;
-    let content_type = parse_mimetype(config, &data.to_vec()).await.map_log_err("parsing mimetype failed".to_string())?;
+    let size = blob.size as i64;
+    let content_type = parse_mimetype_file(&blob.file.path).await.map_log_err("parsing mimetype failed".to_string())?;
     let ext = MIMETYPE_EXT.get(&content_type.as_str()).unwrap_or(&"");
 
     let t = chrono::Local::now().timestamp() as i64;
@@ -780,7 +1103,7 @@ pub async fn import_blob(e: &Event, data: &Vec<u8>, config: &Config, state: &Sta
 
         if !tokio::fs::metadata(&path).await.is_ok() {
             let path_tmp = format!("{path}.tmp");
-            write_to_file(&data, &path_tmp).await.map_log_err("file writing failed".to_string())?;
+            copy_blob(blob, &path_tmp).await.map_log_err("file writing failed".to_string())?;
             tokio::fs::rename(&path_tmp, &path).await.map_log_err("file renaming failed".to_string())?;
             log!("{path_tmp} -> {path}: ok");
         }
@@ -1120,11 +1443,14 @@ impl Drop for TempFile {
 pub async fn parse_mimetype(config: &Config, data: &Vec<u8>) -> tokio::io::Result<String> {
     let tempfile = TempFile::new(config);
     write_to_file(data, &tempfile.path).await?;
+    parse_mimetype_file(&tempfile.path).await
+}
 
+pub async fn parse_mimetype_file(path: &String) -> tokio::io::Result<String> {
     let output = Command::new("file")
         .arg("-b")
         .arg("--mime-type")
-        .arg(&tempfile.path)
+        .arg(path)
         .output()
         .await?;
 
@@ -1156,8 +1482,8 @@ async fn read_from_file(path: &String) -> Result<Vec<u8>, std::io::Error> {
     Ok(data)
 }
 
-pub async fn execute_process(config: &Config, _state: &State, program_path: &OsString, args: &[&str], data: &[u8], verbose: bool) -> io::Result<Vec<u8>> {
-    let mut cmd = if config.sandboxing {
+fn process_command(config: &Config, program_path: &OsString) -> Command {
+    if config.sandboxing {
         let mut cmd = Command::new("bwrap");
         cmd
             .arg("--new-session")
@@ -1169,7 +1495,11 @@ pub async fn execute_process(config: &Config, _state: &State, program_path: &OsS
         cmd
     } else {
         Command::new(program_path)
-    };
+    }
+}
+
+pub async fn execute_process(config: &Config, _state: &State, program_path: &OsString, args: &[&str], data: &[u8], verbose: bool) -> io::Result<Vec<u8>> {
+    let mut cmd = process_command(config, program_path);
 
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -1201,6 +1531,77 @@ pub async fn execute_process(config: &Config, _state: &State, program_path: &OsS
     Ok(output.stdout)
 }
 
+// execute_process for a big input and output: the child's stdin is fed from one file and its stdout
+// collected into another while it runs, so neither passes through this process' memory as a whole.
+// The child gets the same pipes as with execute_process.
+pub async fn execute_process_files(config: &Config, _state: &State, program_path: &OsString, args: &[&str], stdin_path: &String, stdout_path: &String, verbose: bool) -> io::Result<()> {
+    let mut cmd = process_command(config, program_path);
+
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if verbose { dbg!(&cmd); }
+
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let feed = async {
+        if let Some(mut stdin) = stdin {
+            let mut input = io::BufReader::with_capacity(1024*1024, fs::File::open(stdin_path).await?);
+            io::copy_buf(&mut input, &mut stdin).await?;
+        }
+        // the child's stdin is closed here
+        io::Result::Ok(())
+    };
+    let collect = async {
+        let f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(stdout_path)
+            .await?;
+        let mut output = io::BufWriter::with_capacity(1024*1024, f);
+        if let Some(mut stdout) = stdout {
+            io::copy(&mut stdout, &mut output).await?;
+        }
+        output.flush().await?;
+        io::Result::Ok(())
+    };
+    let errors = async {
+        let mut data = Vec::new();
+        if let Some(mut stderr) = stderr {
+            stderr.read_to_end(&mut data).await?;
+        }
+        io::Result::Ok(data)
+    };
+    let (fed, collected, errors) = tokio::join!(feed, collect, errors);
+
+    let status = child.wait().await?;
+
+    if verbose { dbg!(&cmd, program_path, status); }
+
+    fed?;
+    collected?;
+
+    if !status.success() {
+        let errors = errors?;
+        let stderr = String::from_utf8_lossy(&errors);
+        if verbose {
+            eprintln!("Command stderr: {}", stderr);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Command failed with status: {}\n", status)
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn strip_metadata(config: &Config, state: &State, data: Vec<u8>, verbose: bool) -> io::Result<Vec<u8>> {
     match execute_process(config, state, &state.exiftool_path, &["-ignoreMinorErrors", "-all=", "-tagsfromfile", "@", "-Orientation", "-"], &data, verbose).await {
         Ok(output) => Ok(output),
@@ -1217,38 +1618,49 @@ pub async fn strip_metadata(config: &Config, state: &State, data: Vec<u8>, verbo
 }
 
 pub async fn strip_metadata_2(config: &Config, state: &State, input_data: Vec<u8>, verbose: bool) -> anyhow::Result<Vec<u8>> {
-    let mime_type = parse_mimetype(config, &input_data).await?;
+    let input = TempFile::new(config);
+    write_to_file(&input_data, &input.path).await?;
+    drop(input_data);
+
+    let output = strip_metadata_file(config, state, input, verbose).await?;
+    Ok(read_from_file(&output.path).await?)
+}
+
+// The stripping itself, on temp files (the tools read and write files or pipes fed from files, so
+// the size of the media does not matter to this process). The result is a new temp file, or the
+// input itself where nothing is stripped.
+async fn strip_metadata_file(config: &Config, state: &State, input: TempFile, verbose: bool) -> anyhow::Result<TempFile> {
+    let mime_type = parse_mimetype_file(&input.path).await?;
     if verbose { eprintln!("mime type: {mime_type}"); }
 
     // For audio files, exiftool typically doesn't support modification, so skip that step
     if mime_type.starts_with("audio/") {
-        return Ok(input_data);
+        return Ok(input);
     }
 
-    let data = execute_process(config, state, &state.exiftool_path, &["-ignoreMinorErrors", "-all=", "-tagsfromfile", "@", "-Orientation", "-"], &input_data, verbose).await?;
+    let file0 = TempFile::new(config);
+    execute_process_files(config, state, &state.exiftool_path, &["-ignoreMinorErrors", "-all=", "-tagsfromfile", "@", "-Orientation", "-"], &input.path, &file0.path, verbose).await?;
 
     if mime_type.starts_with("image/") {
-        return Ok(data);
+        return Ok(file0);
     }
 
     // For PDFs and other document types, return the exiftool-processed data without ffmpeg
     if mime_type.starts_with("application/pdf") || mime_type.starts_with("text/") {
-        return Ok(data);
+        return Ok(file0);
     }
 
-    let data = if data.len() == 0 && mime_type.starts_with("video/") {
-        input_data
+    let file1 = if fs::metadata(&file0.path).await?.len() == 0 && mime_type.starts_with("video/") {
+        input
     } else {
-        data
+        file0
     };
 
     if let Some(ext) = MIMETYPE_EXT.get(&mime_type.as_str()) {
         let ext = ext.replace(&".", &"");
         if verbose { eprintln!("ext: {ext}"); }
 
-        let file1 = TempFile::new(config);
         if verbose { eprintln!("file1: {}", file1.path); }
-        write_to_file(&data, &file1.path).await?;
 
         let file2 = TempFile::new(config);
         if verbose { eprintln!("file2: {}", file2.path); }
@@ -1260,7 +1672,7 @@ pub async fn strip_metadata_2(config: &Config, state: &State, input_data: Vec<u8
         if !fs::metadata(&file2.path).await.is_ok() {
             anyhow::bail!("file not found: {}", file2.path);
         }
-        Ok(read_from_file(&file2.path).await?)
+        Ok(file2)
     } else {
         anyhow::bail!("unsupported mime type")
     }
@@ -1269,23 +1681,39 @@ pub async fn strip_metadata_2(config: &Config, state: &State, input_data: Vec<u8
 pub use reqwest::Client;
 pub use std::time::Duration;
 
-pub async fn download(url: &str, config: &Config) -> Result<Vec<u8>, reqwest::Error> {
-    download_with_timeout(url, config, 300).await
+pub async fn download(url: &str, config: &Config, inflight: &mut InflightBytes) -> Result<BlobFile, (StatusCode, String)> {
+    download_with_timeout(url, config, 300, inflight).await
 }
 
-pub async fn download_with_timeout(url: &str, config: &Config, timeout: u64) -> Result<Vec<u8>, reqwest::Error> {
+// The blob at `url`, into a temp file. Not more than Config::max_upload_bytes of it are taken: 413
+// when the remote announces more or sends more; 400 for any other failure.
+pub async fn download_with_timeout(url: &str, config: &Config, timeout: u64, inflight: &mut InflightBytes) -> Result<BlobFile, (StatusCode, String)> {
+    let download_error = (StatusCode::BAD_REQUEST, "download error".to_string());
+    let max = config.max_upload_bytes();
+
     let mut client = Client::builder()
         .timeout(Duration::from_secs(timeout));
 
     if let Some(proxy) = &config.proxy {
-        client = client.proxy(reqwest::Proxy::all(proxy)?);
+        client = client.proxy(reqwest::Proxy::all(proxy).map_log_err(download_error.clone())?);
     }
 
-    let client = client.build()?;
+    let client = client.build().map_log_err(download_error.clone())?;
 
-    let response = client.get(url).send().await?;
-    let data = response.bytes().await?.to_vec();
-    Ok(data)
+    let mut response = client.get(url).send().await.map_log_err(download_error.clone())?;
+    if let Some(content_length) = response.content_length() {
+        if content_length > max {
+            log!("download: {content_length} bytes announced, over the limit of {max}");
+            return Err(body_too_large(max));
+        }
+        inflight.reserve(content_length).await?;
+    }
+
+    let mut writer = BlobWriter::new(config).await?;
+    while let Some(chunk) = response.chunk().await.map_log_err(download_error.clone())? {
+        writer.write(&chunk, max, inflight).await?;
+    }
+    writer.finish().await
 }
 
 pub async fn file_exists_at_url_with_timeout(url: &str, config: &Config, timeout: u64) -> Result<bool, reqwest::Error> {
@@ -1311,10 +1739,9 @@ pub fn now_primitive() -> PrimitiveDateTime {
 
 pub async fn cache_data(
     config: &Config,
-    data: Vec<u8>,
+    blob: &BlobFile,
 ) -> Result<Vec<u8>, String> {
-    // let sha256 = sha2::Sha256::digest(&data).to_vec();
-    let sha256 = get_sha256(&data).await?;
+    let sha256 = blob.sha256.clone();
     let sha256_hex = hex::encode(&sha256);
     let dir = format!(
         "{}/{}/{}",
@@ -1329,7 +1756,7 @@ pub async fn cache_data(
 
     let path = format!("{}/{}", dir, sha256_hex);
     if !std::path::Path::new(path.as_str()).exists() {
-        write_to_file(&data, &path).await.map_log_err("file writing failed".to_string())?;
+        copy_blob(blob, &path).await.map_log_err("file writing failed".to_string())?;
     }
 
     Ok(sha256)
@@ -1372,7 +1799,7 @@ pub async fn schedule_processing_node(
 pub async fn schedule_media_processing(
     config: &Config, state: &State,
     pubkey: PublicKey,
-    data: Vec<u8>,
+    blob: &BlobFile,
     sha256_before: Vec<u8>,
     blossom_url: String,
 ) -> Result<Vec<u8>, String> {
@@ -1385,7 +1812,7 @@ pub async fn schedule_media_processing(
             "_v": [
                 {"_ty": "CacheStorage", "_v": Value::Null},
                 {"_ty": "PubKeyId", "_v": pubkey.to_hex()},
-                {"_ty": "Vector{UInt8}", "_cache_sha256": hex::encode(&cache_data(config, data).await?)},
+                {"_ty": "Vector{UInt8}", "_cache_sha256": hex::encode(&cache_data(config, blob).await?)},
                 {"_ty": "Vector{UInt8}", "_v": hex::encode(&sha256_before)},
                 blossom_url,
             ],
@@ -1549,10 +1976,13 @@ mod tests {
             local_storages: super::HashMap::new(),
             sandboxing: false,
             tempdir: "/tmp".into(),
+            log_reads: false,
             ssh_fallback_host: Some("blob-archive".into()),
             ssh_fallback_remote_base: Some("/srv/blobs".into()),
             ssh_fallback_timeout_secs: Some(60),
             media_serving_dir: Some("/mnt/st1/var/www".into()),
+            max_upload_bytes: None,
+            max_inflight_upload_bytes: None,
         }
     }
 
@@ -1577,6 +2007,680 @@ mod tests {
         let wrong = vec![0u8; 32]; // wrong expected hash -> must be rejected
         let err = super::ssh_fetch_and_verify(&cfg, &rel, &wrong).await.unwrap_err();
         assert!(err.contains("sha256 mismatch"), "unexpected error: {err}");
+    }
+}
+
+// PUT: the authorization is checked before the body is read, the size limits, and what an accepted
+// upload leaves behind.
+//
+// The tests named `db_*` store something and need a database: set BLOSSOM_TEST_DATABASE_URL to a
+// THROWAWAY database made from schema.sql (plus the tables of the other databases the queries name:
+// filterlist, processing_nodes, media_uploads_media_block_csam) with a media_storage_priority row
+// for 'st1'. They insert rows; never point it at a real database. Without the variable they pass
+// without testing anything and say so. They also need `file` on the PATH.
+#[cfg(test)]
+mod put_tests {
+    use super::*;
+    use nostr_sdk::prelude::{EventBuilder, Keys, Kind, Tag};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // a directory of its own for each test: temp files, storage, cache
+    struct TestDir(String);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = format!("{}/blossom-test-{}", std::env::temp_dir().display(), uuid::Uuid::new_v4());
+            for sub in ["tmp", "storage", "cache"] {
+                std::fs::create_dir_all(format!("{dir}/{sub}")).unwrap();
+            }
+            TestDir(dir)
+        }
+
+        // the regular files below a subdirectory
+        fn files(&self, sub: &str) -> Vec<String> {
+            fn walk(dir: &std::path::Path, found: &mut Vec<String>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() { walk(&p, found); } else { found.push(p.display().to_string()); }
+                }
+            }
+            let mut found = vec![];
+            walk(std::path::Path::new(&format!("{}/{sub}", self.0)), &mut found);
+            found
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn config(dir: &TestDir) -> Config {
+        Config {
+            port: 0,
+            base_url: "https://blossom.example.com".into(),
+            media_server_url: "https://media.example.com".into(),
+            proxy: None,
+            binary_data_cache_dir: format!("{}/cache", dir.0),
+            cache_database_url: String::new(),
+            membership_database_url: String::new(),
+            log_database_url: None,
+            local_storages: [("st1".to_string(), format!("{}/storage", dir.0))].into_iter().collect(),
+            sandboxing: false,
+            tempdir: format!("{}/tmp", dir.0),
+            log_reads: false,
+            ssh_fallback_host: None,
+            ssh_fallback_remote_base: None,
+            ssh_fallback_timeout_secs: None,
+            media_serving_dir: None,
+            max_upload_bytes: None,
+            max_inflight_upload_bytes: None,
+        }
+    }
+
+    fn test_database_url() -> Option<String> {
+        let url = std::env::var("BLOSSOM_TEST_DATABASE_URL").ok();
+        if url.is_none() {
+            eprintln!("BLOSSOM_TEST_DATABASE_URL is not set: nothing tested");
+        }
+        url
+    }
+
+    // Without a database url the pools point nowhere and fail when used: a test that gets by with
+    // them shows that its request was answered before any database lookup.
+    fn state(config: &Config, database_url: Option<&str>) -> State {
+        let pool = || PoolOptions::new().connect_lazy(database_url.unwrap_or("postgresql://nobody@127.0.0.1:1/none")).unwrap();
+        let tool = |name: &str| which::which(name).map(|p| p.into_os_string()).unwrap_or(OsString::from(name));
+        State {
+            cache_pool: pool(),
+            membership_pool: pool(),
+            log_pool: None,
+            exiftool_path: tool("exiftool"),
+            ffmpeg_path: tool("ffmpeg"),
+            cache: Arc::new(DashMap::new()),
+            hostname: "test".into(),
+            inflight_upload_bytes: Arc::new(InflightBudget::new(config.max_inflight_upload_bytes(), Duration::from_millis(200))),
+        }
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    // "Nostr <base64 of an event of this kind and with these tags>", signed by `keys`
+    fn auth_of_kind(keys: &Keys, kind: u16, tags: &[Vec<String>]) -> String {
+        let event = EventBuilder::new(Kind::Custom(kind), "test")
+            .tags(tags.iter().map(|t| Tag::parse(t.clone()).unwrap()))
+            .sign_with_keys(keys)
+            .unwrap();
+        format!("Nostr {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, event.as_json()))
+    }
+
+    fn tag(fields: &[&str]) -> Vec<String> {
+        fields.iter().map(|f| f.to_string()).collect()
+    }
+
+    // a valid upload authorization for the blob with this hash, as a client sends it
+    fn upload_auth(keys: &Keys, sha256_hex: &str) -> String {
+        auth_of_kind(keys, 24242, &[tag(&["t", "upload"]), tag(&["x", sha256_hex]), tag(&["expiration", &(now() + 600).to_string()])])
+    }
+
+    fn headers(auth: Option<&str>, content_length: Option<u64>) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(auth) = auth {
+            headers.insert("Authorization", auth.parse().unwrap());
+        }
+        if let Some(content_length) = content_length {
+            headers.insert(header::CONTENT_LENGTH, content_length.into());
+        }
+        headers
+    }
+
+    // a request body that records that it was read (and fails)
+    fn unreadable_body(read: &Arc<AtomicBool>) -> axum::body::Body {
+        let read = read.clone();
+        axum::body::Body::wrap_stream(futures::stream::poll_fn(move |_| {
+            read.store(true, Ordering::SeqCst);
+            std::task::Poll::Ready(Some(Err::<Bytes, std::io::Error>(std::io::Error::new(std::io::ErrorKind::Other, "the body was read"))))
+        }))
+    }
+
+    // a request body that arrives in these chunks, with no length known beforehand
+    fn chunked_body(chunks: Vec<Vec<u8>>) -> axum::body::Body {
+        axum::body::Body::wrap_stream(futures::stream::iter(chunks.into_iter().map(|c| Ok::<Bytes, std::io::Error>(Bytes::from(c)))))
+    }
+
+    async fn put(config: &Config, state: &State, path: &str, headers: axum::http::HeaderMap, body: axum::body::Body) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
+        put_handler(headers, Extension(config.clone()), Extension(state.clone()), Path(path.to_string()), RawBody(body)).await
+    }
+
+    async fn body_of(response: Response<axum::body::Body>) -> Vec<u8> {
+        let mut body = response.into_body();
+        let mut data = vec![];
+        while let Some(chunk) = body.data().await {
+            data.extend_from_slice(&chunk.unwrap());
+        }
+        data
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex::encode(sha2::Sha256::digest(data))
+    }
+
+    // a 1x1 PNG followed by random bytes: `file` calls it image/png, and no two are the same blob
+    fn png() -> Vec<u8> {
+        let mut data = hex::decode(concat!(
+            "89504e470d0a1a0a0000000d4948445200000001000000010806000000",
+            "1f15c4890000000a49444154789c63000100000500010d0a2db4",
+            "0000000049454e44ae426082")).unwrap();
+        data.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        data
+    }
+
+    #[tokio::test]
+    async fn no_authorization_is_answered_without_reading_the_body() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+        for path in ["upload", "media", "mirror"] {
+            let read = Arc::new(AtomicBool::new(false));
+            let r = put(&config, &state, path, headers(None, None), unreadable_body(&read)).await;
+            assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "missing auth event".to_string()), "{path}");
+            assert!(!read.load(Ordering::SeqCst), "{path}: the body was read");
+        }
+        assert!(dir.files("tmp").is_empty());
+    }
+
+    #[tokio::test]
+    async fn bad_authorization_is_answered_without_reading_the_body() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+        let keys = Keys::generate();
+        let x = sha256_hex(b"blob");
+
+        // a signed event whose content was changed afterwards: the signature no longer holds
+        let signed = upload_auth(&keys, &x);
+        let json = decode_b64(signed.trim_start_matches("Nostr ")).unwrap();
+        let mut event: Value = serde_json::from_slice(&json).unwrap();
+        event["content"] = json!("changed");
+        let forged = format!("Nostr {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, event.to_string()));
+
+        let expired = auth_of_kind(&keys, 24242, &[tag(&["t", "upload"]), tag(&["x", &x]), tag(&["expiration", &(now() - 10).to_string()])]);
+        let other_kind = auth_of_kind(&keys, 1, &[tag(&["t", "upload"]), tag(&["x", &x])]);
+        let other_action = auth_of_kind(&keys, 24242, &[tag(&["t", "delete"]), tag(&["x", &x])]);
+
+        for (auth, status, msg) in [
+            ("Nostr", StatusCode::BAD_REQUEST, "missing auth event"),
+            ("Bearer abcd", StatusCode::BAD_REQUEST, "invalid auth event"),
+            ("Nostr ****", StatusCode::BAD_REQUEST, "invalid base64 for auth event"),
+            ("Nostr e30=", StatusCode::BAD_REQUEST, "invalid auth event"),
+            (forged.as_str(), StatusCode::UNAUTHORIZED, "auth event verification failed"),
+            (expired.as_str(), StatusCode::UNAUTHORIZED, "auth event expired"),
+            (other_kind.as_str(), StatusCode::UNAUTHORIZED, "wrong kind in auth event"),
+            (other_action.as_str(), StatusCode::UNAUTHORIZED, "invalid action in auth event"),
+        ] {
+            for path in ["upload", "media", "mirror"] {
+                let read = Arc::new(AtomicBool::new(false));
+                let r = put(&config, &state, path, headers(Some(auth), None), unreadable_body(&read)).await;
+                assert_eq!(r.unwrap_err(), (status, msg.to_string()), "{path}: {msg}");
+                assert!(!read.load(Ordering::SeqCst), "{path}: {msg}: the body was read");
+            }
+        }
+        assert!(dir.files("tmp").is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_not_found_without_reading_the_body() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+        let keys = Keys::generate();
+        let auth = upload_auth(&keys, &sha256_hex(b"blob"));
+        for auth in [None, Some(auth.as_str())] {
+            for path in ["uploads", "list", "ef940339e4e34e12520827cf3651c8bbd93c33ba3e3d2d80defc3909ec429050.png"] {
+                let read = Arc::new(AtomicBool::new(false));
+                let r = put(&config, &state, path, headers(auth, None), unreadable_body(&read)).await;
+                assert_eq!(r.unwrap_err(), (StatusCode::NOT_FOUND, "not found".to_string()), "{path}");
+                assert!(!read.load(Ordering::SeqCst), "{path}: the body was read");
+            }
+        }
+    }
+
+    // After such an answer the rest of the body is read and dropped (see discard_rest_of_body), but
+    // not for a client that waits for "100 Continue" before it sends.
+    #[tokio::test]
+    async fn rest_of_the_body_is_discarded_only_after_the_answer() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+
+        let counted_body = |taken: &Arc<std::sync::atomic::AtomicUsize>| {
+            let taken = taken.clone();
+            axum::body::Body::wrap_stream(futures::stream::iter((0..100).map(move |_| {
+                taken.fetch_add(1, Ordering::SeqCst);
+                Ok::<Bytes, std::io::Error>(Bytes::from(vec![0u8; 1000]))
+            })))
+        };
+
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = put(&config, &state, "upload", headers(None, None), counted_body(&taken)).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "missing auth event".to_string()));
+        assert_eq!(taken.load(Ordering::SeqCst), 0, "the body was read before the answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(taken.load(Ordering::SeqCst), 100);
+        assert!(dir.files("tmp").is_empty());
+
+        let taken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut expecting = headers(None, None);
+        expecting.insert(header::EXPECT, "100-continue".parse().unwrap());
+        let r = put(&config, &state, "upload", expecting, counted_body(&taken)).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "missing auth event".to_string()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(taken.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn x_tag_must_name_the_blob() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+        let keys = Keys::generate();
+        let blob = sha2::Sha256::digest(b"blob").to_vec();
+        let event_with = |tags: &[Vec<String>]| {
+            EventBuilder::new(Kind::Custom(24242), "test").tags(tags.iter().map(|t| Tag::parse(t.clone()).unwrap())).sign_with_keys(&keys).unwrap()
+        };
+
+        let other = event_with(&[tag(&["t", "upload"]), tag(&["x", &sha256_hex(b"another blob")])]);
+        assert_eq!(check_x_tag(&other, &blob, &state).await, Err((StatusCode::UNAUTHORIZED, "invalid x tag".to_string())));
+
+        let none = event_with(&[tag(&["t", "upload"])]);
+        assert_eq!(check_x_tag(&none, &blob, &state).await, Err((StatusCode::UNAUTHORIZED, "invalid x tag".to_string())));
+
+        let not_hex = event_with(&[tag(&["t", "upload"]), tag(&["x", "zz"])]);
+        assert_eq!(check_x_tag(&not_hex, &blob, &state).await, Err((StatusCode::BAD_REQUEST, "invalid x tag".to_string())));
+    }
+
+    #[tokio::test]
+    async fn blob_writer_hashes_and_keeps_to_the_limit() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let budget = Arc::new(InflightBudget::new(10*1024, Duration::from_millis(50)));
+        let mut inflight = InflightBytes { budget: budget.clone(), held: 0, received: 0 };
+
+        let mut writer = BlobWriter::new(&config).await.unwrap();
+        writer.write(b"hello ", 11, &mut inflight).await.unwrap();
+        writer.write(b"world", 11, &mut inflight).await.unwrap();
+        let blob = writer.finish().await.unwrap();
+        assert_eq!(blob.size, 11);
+        assert_eq!(hex::encode(&blob.sha256), sha256_hex(b"hello world"));
+        assert_eq!(std::fs::read(&blob.file.path).unwrap(), b"hello world");
+        assert_eq!(dir.files("tmp"), vec![blob.file.path.clone()]);
+        assert_eq!(hash_file(&blob.file.path, None).await.unwrap(), (blob.sha256.clone(), 11));
+
+        // a copy is checked against the blob's hash; a file that changed underneath is not kept
+        let copy = format!("{}/copy", dir.0);
+        copy_blob(&blob, &copy).await.unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), b"hello world");
+        std::fs::write(&blob.file.path, b"hello there").unwrap();
+        assert!(copy_blob(&blob, &copy).await.is_err());
+        assert!(!std::path::Path::new(&copy).exists());
+
+        // dropping the blob removes its temp file
+        drop(blob);
+        assert!(dir.files("tmp").is_empty());
+
+        // one byte over the limit: 413, and the temp file goes with the writer
+        let mut writer = BlobWriter::new(&config).await.unwrap();
+        writer.write(b"hello ", 10, &mut inflight).await.unwrap();
+        let r = writer.write(b"world", 10, &mut inflight).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+        drop(writer);
+        assert!(dir.files("tmp").is_empty());
+
+        // what the request held of the budget goes back when its share is dropped
+        assert_eq!(budget.permits.available_permits(), 9);
+        drop(inflight);
+        assert_eq!(budget.permits.available_permits(), 10);
+    }
+
+    #[tokio::test]
+    async fn inflight_budget_makes_a_request_wait_and_then_refuses_it() {
+        let budget = Arc::new(InflightBudget::new(10*1024, Duration::from_millis(50)));
+        let mut a = InflightBytes { budget: budget.clone(), held: 0, received: 0 };
+        let mut b = InflightBytes { budget: budget.clone(), held: 0, received: 0 };
+
+        // a body with an announced length takes its room at once; its bytes then cost nothing more
+        a.reserve(6*1024).await.unwrap();
+        assert_eq!(budget.permits.available_permits(), 4);
+        a.received(3*1024).await.unwrap();
+        a.received(3*1024).await.unwrap();
+        assert_eq!(budget.permits.available_permits(), 4);
+        // one without takes it as it arrives
+        b.received(3*1024 + 1).await.unwrap();
+        assert_eq!(budget.permits.available_permits(), 0);
+        b.received(1023).await.unwrap();
+        // no room left: refused after the wait
+        let r = b.received(1).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        let mut c = InflightBytes { budget: budget.clone(), held: 0, received: 0 };
+        assert_eq!(c.reserve(1).await.unwrap_err().0, StatusCode::SERVICE_UNAVAILABLE);
+        // room appears while waiting: the request goes on
+        let (r, _) = tokio::join!(c.reserve(6*1024), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(a);
+        });
+        r.unwrap();
+        assert_eq!(budget.permits.available_permits(), 0);
+        drop(b);
+        drop(c);
+        assert_eq!(budget.permits.available_permits(), 10);
+
+        // one upload of the maximum size always fits into the budget
+        let dir = TestDir::new();
+        let mut config = config(&dir);
+        assert_eq!(config.max_upload_bytes(), 10*1024*1024*1024);
+        assert_eq!(config.max_inflight_upload_bytes(), 10*1024*1024*1024);
+        config.max_upload_bytes = Some(1024*1024*1024);
+        assert_eq!(config.max_inflight_upload_bytes(), 8*1024*1024*1024);
+        config.max_inflight_upload_bytes = Some(1);
+        assert_eq!(config.max_inflight_upload_bytes(), 1024*1024*1024);
+        config.max_upload_bytes = Some(1025);
+        let budget = Arc::new(InflightBudget::new(config.max_inflight_upload_bytes(), Duration::from_millis(50)));
+        let mut a = InflightBytes { budget: budget.clone(), held: 0, received: 0 };
+        a.reserve(1025).await.unwrap();
+        assert_eq!(budget.permits.available_permits(), 0);
+    }
+
+    #[tokio::test]
+    async fn db_upload_is_stored_and_described() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let data = png();
+        let hash = sha256_hex(&data);
+        let sha256 = hex::decode(&hash).unwrap();
+
+        // the body arrives in several chunks, with a Content-Length
+        let chunks: Vec<Vec<u8>> = data.chunks(20).map(|c| c.to_vec()).collect();
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), Some(data.len() as u64)), chunked_body(chunks)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json");
+        let descriptor: Value = serde_json::from_slice(&body_of(r).await).unwrap();
+        assert_eq!(descriptor["url"], format!("https://blossom.example.com/{hash}.png"));
+        assert_eq!(descriptor["sha256"], hash);
+        assert_eq!(descriptor["size"], data.len());
+        assert_eq!(descriptor["type"], "image/png");
+        assert!((now() - descriptor["uploaded"].as_i64().unwrap()).abs() < 60);
+        assert_eq!(descriptor.as_object().unwrap().len(), 5);
+
+        // the blob in the storage and in the processing cache, byte for byte; no temp file left
+        let rel = format!("uploads2/{}/{}/{}/{hash}.png", &hash[0..1], &hash[1..3], &hash[3..5]);
+        assert_eq!(dir.files("storage"), vec![format!("{}/storage/{rel}", dir.0)]);
+        assert_eq!(std::fs::read(format!("{}/storage/{rel}", dir.0)).unwrap(), data);
+        assert_eq!(std::fs::read(format!("{}/cache/{}/{}/{hash}", dir.0, &hash[0..2], &hash[2..4])).unwrap(), data);
+        assert!(dir.files("tmp").is_empty());
+
+        // its rows
+        use sqlx::Row;
+        let row = sqlx::query("select media_url, storage_provider, ext, content_type, size from media_storage where sha256 = $1")
+            .bind(&sha256).fetch_one(&state.cache_pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("media_url"), format!("https://media.example.com/{rel}"));
+        assert_eq!(row.get::<String, _>("storage_provider"), "st1");
+        assert_eq!(row.get::<String, _>("ext"), ".png");
+        assert_eq!(row.get::<String, _>("content_type"), "image/png");
+        assert_eq!(row.get::<i64, _>("size"), data.len() as i64);
+        let row = sqlx::query("select pubkey, path, size, mimetype from media_uploads where sha256 = $1")
+            .bind(&sha256).fetch_one(&state.membership_pool).await.unwrap();
+        assert_eq!(row.get::<Vec<u8>, _>("pubkey"), keys.public_key().to_bytes().to_vec());
+        assert_eq!(row.get::<String, _>("path"), format!("/{rel}"));
+        assert_eq!(row.get::<i64, _>("size"), data.len() as i64);
+        assert_eq!(row.get::<String, _>("mimetype"), "image/png");
+        #[cfg(feature = "media-processing")]
+        {
+            let row = sqlx::query("select count(*) as n from processing_nodes where func = 'import_upload_3' and args->'_v'->2->>'_cache_sha256' = $1 and args->'_v'->3->>'_v' = $1")
+                .bind(&hash).fetch_one(&state.cache_pool).await.unwrap();
+            assert_eq!(row.get::<i64, _>("n"), 1);
+        }
+
+        // HEAD and GET of the stored blob
+        let r = head_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{hash}.png"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(r.headers()[header::CONTENT_LENGTH], data.len().to_string().as_str());
+        let r = get_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(hash.clone())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND);
+        assert_eq!(r.headers()[header::LOCATION], format!("https://media.example.com/{rel}").as_str());
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "image/png");
+    }
+
+    #[tokio::test]
+    async fn db_upload_whose_x_tag_names_another_blob_is_rejected() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let data = png();
+
+        let auth = upload_auth(&keys, &sha256_hex(b"another blob"));
+        let r = put(&config, &state, "upload", headers(Some(&auth), Some(data.len() as u64)), chunked_body(vec![data.clone()])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::UNAUTHORIZED, "invalid x tag".to_string()));
+
+        // an event without any x tag passes the checks before the body, not the one after it
+        let auth = auth_of_kind(&keys, 24242, &[tag(&["t", "upload"])]);
+        let r = put(&config, &state, "upload", headers(Some(&auth), Some(data.len() as u64)), chunked_body(vec![data.clone()])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::UNAUTHORIZED, "invalid x tag".to_string()));
+
+        assert!(dir.files("storage").is_empty());
+        assert!(dir.files("cache").is_empty());
+        assert!(dir.files("tmp").is_empty());
+    }
+
+    #[tokio::test]
+    async fn db_upload_over_the_limit_is_too_large() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let mut config = config(&dir);
+        config.max_upload_bytes = Some(1000);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let auth = upload_auth(&keys, &sha256_hex(b"blob"));
+
+        for path in ["upload", "media"] {
+            // announced: answered without reading the body
+            let read = Arc::new(AtomicBool::new(false));
+            let r = put(&config, &state, path, headers(Some(&auth), Some(1001)), unreadable_body(&read)).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            assert!(!read.load(Ordering::SeqCst), "{path}: the body was read");
+
+            // not announced: cut off while receiving
+            let r = put(&config, &state, path, headers(Some(&auth), None), chunked_body(vec![vec![0u8; 600], vec![0u8; 400], vec![0u8; 1]])).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        assert!(dir.files("tmp").is_empty());
+        assert!(dir.files("storage").is_empty());
+        assert_eq!(state.inflight_upload_bytes.permits.available_permits() as u64, config.max_inflight_upload_bytes().div_ceil(INFLIGHT_UNIT));
+    }
+
+    #[tokio::test]
+    async fn db_upload_of_exactly_the_limit_is_accepted() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let mut config = config(&dir);
+        let data = png();
+        config.max_upload_bytes = Some(data.len() as u64);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let hash = sha256_hex(&data);
+
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![data.clone()])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(dir.files("storage").len(), 1);
+        assert!(dir.files("tmp").is_empty());
+    }
+
+    #[tokio::test]
+    async fn db_mirror_request_over_64k_is_too_large() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let auth = upload_auth(&keys, &sha256_hex(b"blob"));
+
+        let read = Arc::new(AtomicBool::new(false));
+        let r = put(&config, &state, "mirror", headers(Some(&auth), Some(64*1024 + 1)), unreadable_body(&read)).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!read.load(Ordering::SeqCst), "the body was read");
+
+        let r = put(&config, &state, "mirror", headers(Some(&auth), None), chunked_body(vec![vec![b'['; 40*1024], vec![b'['; 24*1024], vec![b'[']])).await;
+        assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 64 KiB of it are read and parsed
+        let r = put(&config, &state, "mirror", headers(Some(&auth), None), chunked_body(vec![vec![b'['; 64*1024]])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "invalid json".to_string()));
+    }
+
+    #[tokio::test]
+    async fn db_blocked_pubkey_is_answered_without_reading_the_body() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        sqlx::query("insert into filterlist (target, target_type, blocked, grp) values ($1, 'pubkey', true, 'csam')")
+            .bind(keys.public_key().to_bytes().to_vec()).execute(&state.membership_pool).await.unwrap();
+
+        let read = Arc::new(AtomicBool::new(false));
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &sha256_hex(b"blob"))), None), unreadable_body(&read)).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::UNAUTHORIZED, "pubkey is blocked".to_string()));
+        assert!(!read.load(Ordering::SeqCst), "the body was read");
+    }
+
+    #[tokio::test]
+    async fn db_upload_waits_for_the_inflight_budget_and_is_then_told_to_retry() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let mut config = config(&dir);
+        config.max_upload_bytes = Some(4096);
+        config.max_inflight_upload_bytes = Some(4096);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let data = png();
+        let hash = sha256_hex(&data);
+
+        // another request holds the budget
+        let mut other = InflightBytes::new(&state);
+        other.reserve(4000).await.unwrap();
+
+        // with an announced length: told to retry without its body being read
+        let read = Arc::new(AtomicBool::new(false));
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), Some(data.len() as u64)), unreadable_body(&read)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+        assert!(!read.load(Ordering::SeqCst), "the body was read");
+
+        // without: when its bytes arrive
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![data.clone()])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "5");
+        assert!(dir.files("tmp").is_empty());
+        assert!(dir.files("storage").is_empty());
+
+        // the other request ended: the same uploads go through
+        drop(other);
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), Some(data.len() as u64)), chunked_body(vec![data.clone()])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![data.clone()])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(state.inflight_upload_bytes.permits.available_permits(), 4);
+    }
+
+    // serves these blobs at /<name> on a loopback port; `announce`: with a Content-Length
+    async fn blob_server(blobs: Vec<(String, Vec<u8>)>, announce: bool) -> String {
+        let blobs: Arc<HashMap<String, Vec<u8>>> = Arc::new(blobs.into_iter().collect());
+        let app = Router::new().route("/:name", get(move |Path(name): Path<String>| {
+            let blobs = blobs.clone();
+            async move {
+                match blobs.get(&name) {
+                    Some(data) if announce => Response::builder().status(StatusCode::OK).body(axum::body::Body::from(data.clone())).unwrap(),
+                    Some(data) => {
+                        let chunks: Vec<Vec<u8>> = data.chunks(16*1024).map(|c| c.to_vec()).collect();
+                        Response::builder().status(StatusCode::OK).body(chunked_body(chunks)).unwrap()
+                    }
+                    None => Response::builder().status(StatusCode::NOT_FOUND).body(axum::body::Body::empty()).unwrap(),
+                }
+            }
+        }));
+        let server = axum::Server::bind(&"127.0.0.2:0".parse().unwrap()).serve(app.into_make_service());
+        let addr = server.local_addr();
+        tokio::spawn(server);
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn db_mirror_stores_the_remote_blob() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let data = png();
+        let hash = sha256_hex(&data);
+
+        for announce in [true, false] {
+            let remote = blob_server(vec![(format!("{hash}.png"), data.clone())], announce).await;
+            let request = json!({"url": format!("{remote}/{hash}.png")}).to_string().into_bytes();
+            let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &hash)), Some(request.len() as u64)), chunked_body(vec![request])).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let descriptor: Value = serde_json::from_slice(&body_of(r).await).unwrap();
+            assert_eq!(descriptor["url"], format!("https://blossom.example.com/{hash}.png"));
+            assert_eq!(descriptor["sha256"], hash);
+            assert_eq!(descriptor["size"], data.len());
+            assert_eq!(descriptor["type"], "image/png");
+            let rel = format!("uploads2/{}/{}/{}/{hash}.png", &hash[0..1], &hash[1..3], &hash[3..5]);
+            assert_eq!(std::fs::read(format!("{}/storage/{rel}", dir.0)).unwrap(), data);
+            assert!(dir.files("tmp").is_empty());
+        }
+
+        // the x tag is compared with the hash in the url
+        let remote = blob_server(vec![(format!("{hash}.png"), data.clone())], true).await;
+        let request = json!({"url": format!("{remote}/{hash}.png")}).to_string().into_bytes();
+        let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &sha256_hex(b"another blob"))), None), chunked_body(vec![request])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::UNAUTHORIZED, "invalid x tag".to_string()));
+    }
+
+    #[tokio::test]
+    async fn db_mirror_of_a_blob_over_the_limit_is_too_large() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let mut config = config(&dir);
+        config.max_upload_bytes = Some(100*1024);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let mut data = png();
+        data.resize(100*1024 + 1, 7);
+        let hash = sha256_hex(&data);
+
+        // announced by the remote, or only noticed while its body arrives
+        for announce in [true, false] {
+            let remote = blob_server(vec![(format!("{hash}.png"), data.clone())], announce).await;
+            let request = json!({"url": format!("{remote}/{hash}.png")}).to_string().into_bytes();
+            let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![request])).await;
+            assert_eq!(r.unwrap_err().0, StatusCode::PAYLOAD_TOO_LARGE, "announce: {announce}");
+            assert!(dir.files("tmp").is_empty());
+            assert!(dir.files("storage").is_empty());
+        }
+        assert_eq!(state.inflight_upload_bytes.permits.available_permits() as u64, config.max_inflight_upload_bytes().div_ceil(INFLIGHT_UNIT));
+
+        // nothing answers at the url
+        let request = json!({"url": format!("http://127.0.0.2:1/{hash}.png")}).to_string().into_bytes();
+        let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![request])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "download error".to_string()));
     }
 }
 

@@ -15,5 +15,7 @@
     "ssh_fallback_host": "blob-archive",
     "ssh_fallback_remote_base": "/srv/blobs",
     "ssh_fallback_timeout_secs": 300,
-    "media_serving_dir": "/mnt/st1/var/www"
+    "media_serving_dir": "/mnt/st1/var/www",
+    "max_upload_bytes": 10737418240,
+    "max_inflight_upload_bytes": 8589934592
 }

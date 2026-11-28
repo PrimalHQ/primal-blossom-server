@@ -40,6 +40,21 @@ Notes:
 - Alternatively, run `cargo sqlx prepare` against a live DB to generate a `.sqlx` offline cache so
   future builds don't need a database.
 
+## Tests
+
+```bash
+nix develop --command sh -c \
+  'DATABASE_URL="postgresql://USER@HOST:PORT/DATABASE" cargo test'
+```
+
+- `DATABASE_URL` is only read at compile time, as for a build.
+- The tests named `db_*` store blobs and rows. They run only when `BLOSSOM_TEST_DATABASE_URL` names a
+  **throwaway** database with the schema (`schema.sql` plus the tables of the other databases the
+  queries use: `filterlist`, `processing_nodes`, `media_uploads_media_block_csam`) and a
+  `media_storage_priority` row for `st1`; without it they pass without testing anything. Never point
+  it at a real database. They need `file` on the `PATH` and write only below the system temp dir.
+- The `ssh_live_*` tests are ignored by default: they open an ssh connection to a real host.
+
 ## Running
 
 The server is started with the `serve` subcommand and a config file:

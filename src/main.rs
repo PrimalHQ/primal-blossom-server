@@ -2,7 +2,6 @@
 // cleanup error handling
 
 pub use std::{env, net::SocketAddr};
-use axum::extract::DefaultBodyLimit;
 pub use tokio::signal;
 pub use socket2::{Socket, Domain, Type, Protocol};
 
@@ -65,7 +64,9 @@ async fn my_main(config: Config, state: State, cli: Cli) -> anyhow::Result<()> {
             let app = Router::new()
                 .route("/", get(welcome_page_handler))
                 .route("/:path", options(options_handler).head(head_handler).get(get_handler).delete(delete_handler))
-                .route("/:path", put(put_handler).layer(DefaultBodyLimit::max(10*1024*1024*1024)))
+                // put_handler takes the body as a stream and enforces the size limits itself
+                // (max_upload_bytes in the config)
+                .route("/:path", put(put_handler))
                 .route("/list/:path", options(options_handler).head(head_handler).get(get_list_handler))
                 .layer(Extension(config))
                 .layer(Extension(state))
