@@ -471,6 +471,44 @@ pub async fn check_x_tag(
     Ok(())
 }
 
+// Content types a browser only shows or plays. A blob of any other type (html, svg, scripts, pdf,
+// json, text, ...) is whatever its uploader made it, and must not run as a page of this origin.
+pub fn is_passive_media_type(content_type: &str) -> bool {
+    let content_type = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(content_type.as_str(), "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif" | "image/vnd.microsoft.icon")
+        || content_type.starts_with("video/")
+        || content_type.starts_with("audio/")
+}
+
+// Headers for an answer about a blob of this content type. Always: the type is not to be guessed.
+// `with_content` (the answer carries the blob's bytes) and not passive media: sandboxed, and a
+// download instead of a page.
+pub fn blob_headers(content_type: &str, with_content: bool) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![("X-Content-Type-Options", "nosniff")];
+    if with_content && !is_passive_media_type(content_type) {
+        headers.push(("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"));
+        headers.push(("Content-Disposition", "attachment"));
+    }
+    headers
+}
+
+// The answer that carries a blob's bytes itself.
+pub fn blob_content_response(content_type: String, data: Vec<u8>) -> Response<axum::body::Body> {
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, data.len())
+        .header("Access-Control-Allow-Methods", "*")
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Access-Control-Allow-Headers", "*");
+    for (name, value) in blob_headers(&content_type, true) {
+        response = response.header(name, value);
+    }
+    response
+        .header(header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(data))
+        .unwrap()
+}
+
 pub fn make_response(
     status: StatusCode,
     content_type: &str,
@@ -536,9 +574,12 @@ pub async fn head_handler(
         Ok(make_response(StatusCode::OK, "text/plain", "ok", vec![]))
     } else {
         if let Some(r) = extract_blob_record(&state, &path).await? {
-            Ok(make_response(StatusCode::OK, r.content_type.as_str(), "", vec![
-                    (header::CONTENT_LENGTH.as_str(), &r.size.to_string().as_str()),
-            ]))
+            let size = r.size.to_string();
+            let mut headers = vec![
+                    (header::CONTENT_LENGTH.as_str(), size.as_str()),
+            ];
+            headers.extend(blob_headers(&r.content_type, false));
+            Ok(make_response(StatusCode::OK, r.content_type.as_str(), "", headers))
         } else {
             Err((StatusCode::NOT_FOUND, "not found".to_string()))
         }
@@ -582,15 +623,7 @@ pub async fn get_handler(
                     match ssh_fetch_and_verify(&config, &rel, &sha256).await {
                         Ok(data) => {
                             log!("GET {path}: served {} bytes from ssh fallback", data.len());
-                            return Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .header(header::CONTENT_TYPE, r.content_type)
-                                .header(header::CONTENT_LENGTH, data.len())
-                                .header("Access-Control-Allow-Methods", "*")
-                                .header("Access-Control-Allow-Origin", "*")
-                                .header("Access-Control-Allow-Headers", "*")
-                                .body(axum::body::Body::from(data))
-                                .unwrap());
+                            return Ok(blob_content_response(r.content_type, data));
                         }
                         Err(e) => {
                             log!("GET {path}: ssh fallback failed: {e}");
@@ -601,9 +634,13 @@ pub async fn get_handler(
             }
         }
 
-        Ok(Response::builder()
+        let mut response = Response::builder()
             .status(StatusCode::FOUND)
-            .header(header::LOCATION, r.media_url)
+            .header(header::LOCATION, r.media_url);
+        for (name, value) in blob_headers(&r.content_type, false) {
+            response = response.header(name, value);
+        }
+        Ok(response
             .header(header::CONTENT_TYPE, r.content_type)
             .header("Access-Control-Allow-Methods", "*")
             .header("Access-Control-Allow-Origin", "*")
@@ -895,6 +932,7 @@ pub async fn put_handler_(
         log!("PUT {} pubkey: {}", hex::encode(&sha256), e.pubkey.to_hex());
 
         let blob = download(url, &config, &mut inflight).await?;
+        check_blob_type(&blob).await?;
         let (r, burl) = import_blob(&e, &blob, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
 
         #[cfg(feature = "media-processing")]
@@ -949,10 +987,7 @@ pub async fn put_handler_(
             blob
         };
 
-        let content_type = parse_mimetype_file(&blob.file.path).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "parsing mimetype failed".to_string()))?;
-        if REJECTED_MIMETYPES.contains(content_type.as_str()) {
-            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("upload rejected: unsupported media type {content_type}")));
-        }
+        check_blob_type(&blob).await?;
 
         let (r, burl) = import_blob(&e, &blob, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
 
@@ -967,6 +1002,15 @@ pub async fn put_handler_(
                 vec![]), e);
         Ok(res)
     }
+}
+
+// The types that are refused, whichever way the blob came (upload, media, mirror).
+async fn check_blob_type(blob: &BlobFile) -> Result<(), (StatusCode, String)> {
+    let content_type = parse_mimetype_file(&blob.file.path).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "parsing mimetype failed".to_string()))?;
+    if REJECTED_MIMETYPES.contains(content_type.as_str()) {
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, format!("upload rejected: unsupported media type {content_type}")));
+    }
+    Ok(())
 }
 
 // A blob in a temp file under `tempdir` (removed when this is dropped), with the size and the
@@ -2598,6 +2642,114 @@ mod put_tests {
         let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![data.clone()])).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(state.inflight_upload_bytes.permits.available_permits(), 4);
+    }
+
+    const SANDBOX: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:";
+
+    #[test]
+    fn only_passive_media_is_served_inline() {
+        for content_type in ["image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/vnd.microsoft.icon",
+                             "video/mp4", "video/quicktime", "video/webm", "audio/mpeg", "audio/ogg", "IMAGE/PNG", "image/png; charset=binary"] {
+            assert!(is_passive_media_type(content_type), "{content_type}");
+            assert_eq!(blob_headers(content_type, true), vec![("X-Content-Type-Options", "nosniff")], "{content_type}");
+            assert_eq!(blob_headers(content_type, false), vec![("X-Content-Type-Options", "nosniff")], "{content_type}");
+        }
+        for content_type in ["text/html", "image/svg+xml", "text/javascript", "application/wasm", "application/pdf", "application/json",
+                             "text/plain", "application/xhtml+xml", "text/xml", "application/octet-stream", "inode/x-empty", "",
+                             "image/svg+xml; charset=utf-8", "TEXT/HTML", "imagex/png", "video", "text/html;image/png"] {
+            assert!(!is_passive_media_type(content_type), "{content_type}");
+            assert_eq!(blob_headers(content_type, true), vec![
+                ("X-Content-Type-Options", "nosniff"),
+                ("Content-Security-Policy", SANDBOX),
+                ("Content-Disposition", "attachment"),
+            ], "{content_type}");
+            // an answer without the bytes (HEAD, the redirect) has nothing to sandbox
+            assert_eq!(blob_headers(content_type, false), vec![("X-Content-Type-Options", "nosniff")], "{content_type}");
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_with_the_bytes_of_a_blob_is_neutralised_by_its_type() {
+        for (content_type, active) in [("text/html", true), ("image/svg+xml", true), ("image/png", false)] {
+            let r = blob_content_response(content_type.to_string(), b"<script>1</script>".to_vec());
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(r.headers()[header::CONTENT_LENGTH], "18");
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(r.headers()["access-control-allow-origin"], "*");
+            if active {
+                assert_eq!(r.headers()["content-security-policy"], SANDBOX);
+                assert_eq!(r.headers()["content-disposition"], "attachment");
+            } else {
+                assert!(!r.headers().contains_key("content-security-policy"));
+                assert!(!r.headers().contains_key("content-disposition"));
+            }
+            assert_eq!(body_of(r).await, b"<script>1</script>");
+        }
+    }
+
+    // html and svg are still accepted (existing clients store them); what changed is how they are answered
+    #[tokio::test]
+    async fn db_head_and_redirect_of_a_blob_say_nosniff() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let unique = uuid::Uuid::new_v4();
+
+        for (data, content_type, ext) in [
+            (png(), "image/png", ".png"),
+            (format!("<!DOCTYPE html><html><body><script>1</script>{unique}</body></html>").into_bytes(), "text/html", ".html"),
+            (format!("<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><script>1</script><!--{unique}--></svg>").into_bytes(), "image/svg+xml", ".svg"),
+        ] {
+            let hash = sha256_hex(&data);
+            let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), Some(data.len() as u64)), chunked_body(vec![data.clone()])).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{content_type}");
+            let descriptor: Value = serde_json::from_slice(&body_of(r).await).unwrap();
+            assert_eq!(descriptor["type"], content_type);
+            assert_eq!(descriptor["url"], format!("https://blossom.example.com/{hash}{ext}"));
+
+            let r = head_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{hash}{ext}"))).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(r.headers()[header::CONTENT_LENGTH], data.len().to_string().as_str());
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{content_type}");
+            assert!(!r.headers().contains_key("content-disposition"));
+
+            let r = get_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{hash}{ext}"))).await.unwrap();
+            assert_eq!(r.status(), StatusCode::FOUND);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], content_type);
+            assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{content_type}");
+            assert_eq!(r.headers()["access-control-allow-origin"], "*");
+            assert!(r.headers()[header::LOCATION].to_str().unwrap().ends_with(&format!("/{hash}{ext}")));
+        }
+    }
+
+    // /mirror refuses the types /upload refuses
+    #[tokio::test]
+    async fn db_mirror_of_a_rejected_type_is_unsupported() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let mut data = vec![0u8, 1, 2, 3];
+        data.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let hash = sha256_hex(&data);
+        let rejected = (StatusCode::UNSUPPORTED_MEDIA_TYPE, "upload rejected: unsupported media type application/octet-stream".to_string());
+
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![data.clone()])).await;
+        assert_eq!(r.unwrap_err(), rejected);
+
+        let remote = blob_server(vec![(hash.clone(), data.clone())], true).await;
+        let request = json!({"url": format!("{remote}/{hash}")}).to_string().into_bytes();
+        let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![request])).await;
+        assert_eq!(r.unwrap_err(), rejected);
+
+        assert!(dir.files("storage").is_empty());
+        assert!(dir.files("cache").is_empty());
+        assert!(dir.files("tmp").is_empty());
     }
 
     // serves these blobs at /<name> on a loopback port; `announce`: with a Content-Length
