@@ -932,6 +932,11 @@ pub async fn put_handler_(
         log!("PUT {} pubkey: {}", hex::encode(&sha256), e.pubkey.to_hex());
 
         let blob = download(url, &config, &mut inflight).await?;
+        // what is stored for this authorization is the blob it names (its x tag, the hash in the url)
+        if blob.sha256 != sha256 {
+            log!("PUT {path}: got a blob with the sha256 {}", hex::encode(&blob.sha256));
+            return Err((StatusCode::BAD_REQUEST, "downloaded blob does not match the sha256 in the url".to_string()));
+        }
         check_blob_type(&blob).await?;
         let (r, burl) = import_blob(&e, &blob, &config, &state).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "blob import error".to_string()))?;
 
@@ -2723,6 +2728,39 @@ mod put_tests {
             assert_eq!(r.headers()["x-content-type-options"], "nosniff", "{content_type}");
             assert_eq!(r.headers()["access-control-allow-origin"], "*");
             assert!(r.headers()[header::LOCATION].to_str().unwrap().ends_with(&format!("/{hash}{ext}")));
+        }
+    }
+
+    // /mirror stores only the blob that the url (and with it the authorization's x tag) names
+    #[tokio::test]
+    async fn db_mirror_of_other_bytes_than_named_is_rejected() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let (named, served) = (png(), png());
+        let hash = sha256_hex(&named);
+
+        for announce in [true, false] {
+            let remote = blob_server(vec![(format!("{hash}.png"), served.clone())], announce).await;
+            let request = json!({"url": format!("{remote}/{hash}.png")}).to_string().into_bytes();
+            let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, &hash)), None), chunked_body(vec![request])).await;
+            assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "downloaded blob does not match the sha256 in the url".to_string()));
+        }
+        // a url whose name is no sha256 at all (hex of another length): nothing can match it
+        let remote = blob_server(vec![("abcd.png".to_string(), served.clone())], true).await;
+        let request = json!({"url": format!("{remote}/abcd.png")}).to_string().into_bytes();
+        let r = put(&config, &state, "mirror", headers(Some(&upload_auth(&keys, "abcd")), None), chunked_body(vec![request])).await;
+        assert_eq!(r.unwrap_err(), (StatusCode::BAD_REQUEST, "downloaded blob does not match the sha256 in the url".to_string()));
+
+        assert!(dir.files("storage").is_empty());
+        assert!(dir.files("cache").is_empty());
+        assert!(dir.files("tmp").is_empty());
+        use sqlx::Row;
+        for h in [sha256_hex(&named), sha256_hex(&served)] {
+            let row = sqlx::query("select count(*) as n from media_uploads where sha256 = $1").bind(hex::decode(&h).unwrap()).fetch_one(&state.membership_pool).await.unwrap();
+            assert_eq!(row.get::<i64, _>("n"), 0);
         }
     }
 
