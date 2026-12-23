@@ -3,7 +3,7 @@ use axum::body::HttpBody;
 pub use axum::{
     extract::{Extension, Path},
     http::{header, Response, StatusCode},
-    routing::{options, get, put},
+    routing::{options, get, put, post},
     Router,
 };
 pub use axum::{
@@ -595,32 +595,53 @@ pub async fn welcome_page_handler(
     Ok(make_response(StatusCode::OK, "text/plain", "Welcome to Primal Blossom server. Implemented: BUD-01, BUD-02, BUD-04, BUD-05", vec![]))
 }
 
+// How long a client may keep GET's answer about a blob: its redirect to an object-store copy a day,
+// to the first-day local copy (which the offload replaces) 5 minutes, a 404 a minute.
+pub const REDIRECT_CACHE_CONTROL: &str = "public, max-age=86400";
+pub const LOCAL_REDIRECT_CACHE_CONTROL: &str = "public, max-age=300";
+pub const NOT_FOUND_CACHE_CONTROL: &str = "public, max-age=60";
+
 pub async fn get_handler(
     headers: axum::http::HeaderMap,
     Extension(config): Extension<Config>,
     Extension(state): Extension<State>,
     Path(path): Path<String>,
 ) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
+    match get_handler_(headers, &config, &state, path).await {
+        Err((StatusCode::NOT_FOUND, msg)) => Ok(make_response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", &msg, vec![
+            ("Cache-Control", NOT_FOUND_CACHE_CONTROL),
+            ("X-Content-Type-Options", "nosniff"),
+        ])),
+        r => r,
+    }
+}
+
+async fn get_handler_(
+    headers: axum::http::HeaderMap,
+    config: &Config,
+    state: &State,
+    path: String,
+) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
     if config.log_reads { log!("GET {path} | {}", get_user_agent(&headers)); }
 
     let sha256 = parse_sha256_from_path(&path)?;
-    let rec = extract_blob_record(&state, &path).await?;
+    let rec = extract_blob_record(state, &path).await?;
 
     if let Some(r) = rec {
         // For host-local files (media_url points at our media server) whose bytes are
         // missing from local disk, pull them from the SSH fallback host, verify the
         // sha256, and stream them directly instead of redirecting to a 404.
-        if ssh_fallback_enabled(&config) && r.media_url.starts_with(&config.media_server_url) {
+        if ssh_fallback_enabled(config) && r.media_url.starts_with(&config.media_server_url) {
             let sha256_hex = hex::encode(&sha256);
             if let Ok(rel) = remote_relpath_for(&r.media_url, &config.media_server_url, &sha256_hex) {
-                if !exists_in_serving_dir(&config, &rel).await {
+                if !exists_in_serving_dir(config, &rel).await {
                     let remote = format!(
                         "{}{rel}",
                         config.ssh_fallback_remote_base.as_deref().unwrap_or("")
                     );
                     log!("GET {path}: local miss, fetching from ssh fallback ({}): {remote}",
                          config.ssh_fallback_host.as_deref().unwrap_or(""));
-                    match ssh_fetch_and_verify(&config, &rel, &sha256).await {
+                    match ssh_fetch_and_verify(config, &rel, &sha256).await {
                         Ok(data) => {
                             log!("GET {path}: served {} bytes from ssh fallback", data.len());
                             return Ok(blob_content_response(r.content_type, data));
@@ -634,8 +655,10 @@ pub async fn get_handler(
             }
         }
 
+        let cache_control = if is_stable_copy(config, &r.media_url) { REDIRECT_CACHE_CONTROL } else { LOCAL_REDIRECT_CACHE_CONTROL };
         let mut response = Response::builder()
             .status(StatusCode::FOUND)
+            .header(header::CACHE_CONTROL, cache_control)
             .header(header::LOCATION, r.media_url);
         for (name, value) in blob_headers(&r.content_type, false) {
             response = response.header(name, value);
@@ -1289,6 +1312,151 @@ pub async fn find_blob(
     state.cache.insert(sha256, result.clone());
 
     Ok(result)
+}
+
+// ---------- POST /resolve: many blobs to their best copy in one request ----------
+
+// The most hashes one /resolve request may name.
+pub const RESOLVE_MAX_HASHES: usize = 500;
+// The largest /resolve request body: 500 quoted hex hashes are ~34 KB.
+pub const RESOLVE_MAX_BODY_BYTES: usize = 64*1024;
+
+// find_blob for many hashes at once, with the same answers: None for a blob that is unknown, blocked
+// (every uploader's pubkey is blocked) or has no unblocked copy, else its best-priority copy. Two
+// queries for all the hashes not in state.cache; their answers go into it, as find_blob's do.
+pub async fn find_blobs(
+    state: &State,
+    hashes: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, Option<Upload>>, (StatusCode, String)> {
+    let mut found: HashMap<Vec<u8>, Option<Upload>> = HashMap::new();
+    let mut misses: Vec<Vec<u8>> = vec![];
+    for h in hashes {
+        if found.contains_key(h) || misses.contains(h) {
+            continue;
+        }
+        match state.cache.get(h) {
+            Some(entry) => { found.insert(h.clone(), entry.clone()); }
+            None => misses.push(h.clone()),
+        }
+    }
+    if misses.is_empty() {
+        return Ok(found);
+    }
+
+    let blocked: HashSet<Vec<u8>> = sqlx::query!(
+        r#"
+        SELECT mu.sha256 AS "sha256!"
+          FROM media_uploads mu
+          LEFT JOIN filterlist fl ON fl.target = mu.pubkey AND fl.target_type = 'pubkey'
+         WHERE mu.sha256 = ANY($1)
+         GROUP BY mu.sha256
+        HAVING BOOL_AND(COALESCE(fl.blocked, FALSE))
+        "#,
+        &misses
+    ).fetch_all(&state.membership_pool).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()))?
+        .into_iter().map(|r| r.sha256).collect();
+
+    let mut copies: HashMap<Vec<u8>, Upload> = HashMap::new();
+    for r in sqlx::query!(
+        r#"
+        SELECT DISTINCT ON (ms.sha256)
+               ms.sha256 AS "sha256!",
+               ms.media_url,
+               ms.content_type AS mimetype,
+               ms.size
+          FROM media_storage ms
+          JOIN media_storage_priority msp
+            ON msp.storage_provider = ms.storage_provider
+         WHERE ms.sha256 = ANY($1)
+           AND ms.media_block_id IS NULL
+         ORDER BY ms.sha256, msp.priority
+        "#,
+        &misses
+    ).fetch_all(&state.cache_pool).await.map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "db error".to_string()))? {
+        copies.insert(r.sha256.clone(), Upload {
+            sha256: r.sha256,
+            media_url: r.media_url,
+            mimetype: r.mimetype,
+            size: r.size,
+        });
+    }
+
+    for h in misses {
+        let result = if blocked.contains(&h) {
+            log!("error: uploaded blob {} is blocked", hex::encode(&h));
+            None
+        } else {
+            copies.remove(&h)
+        };
+        state.cache.insert(h.clone(), result.clone());
+        found.insert(h, result);
+    }
+    Ok(found)
+}
+
+#[derive(Deserialize)]
+pub struct ResolveRequest {
+    pub sha256: Vec<String>,
+}
+
+// A copy on our own media server (media_server_url) is the first-day local file, which the offload
+// replaces by the object-store copy: an address of it is not to be kept long.
+pub fn is_stable_copy(config: &Config, media_url: &str) -> bool {
+    !media_url.starts_with(&config.media_server_url)
+}
+
+// POST /resolve {"sha256": ["<hex>", ...]} (at most RESOLVE_MAX_HASHES) answers, for each hash (lower
+// case hex), null when GET would answer 404, else
+//   {"url": the address GET redirects to, "blossom_url": the blob's Blossom address,
+//    "type", "size", "stable": false while the url is the first-day local copy}.
+// For a backend that builds pages with many blobs (Tsunami): one request instead of one redirect
+// per blob for each reader. Served on the LAN only; the front door does not pass it on.
+pub async fn resolve_handler(
+    headers: axum::http::HeaderMap,
+    Extension(config): Extension<Config>,
+    Extension(state): Extension<State>,
+    body: Bytes,
+) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
+    if config.log_reads { log!("POST resolve {} bytes | {}", body.len(), get_user_agent(&headers)); }
+    if body.len() > RESOLVE_MAX_BODY_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, format!("request body over {RESOLVE_MAX_BODY_BYTES} bytes")));
+    }
+    let req: ResolveRequest = serde_json::from_slice(&body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("expected {{\"sha256\": [hex, ...]}}: {e}")))?;
+    if req.sha256.len() > RESOLVE_MAX_HASHES {
+        return Err((StatusCode::BAD_REQUEST, format!("more than {RESOLVE_MAX_HASHES} hashes")));
+    }
+    let mut hashes = Vec::with_capacity(req.sha256.len());
+    for s in &req.sha256 {
+        match hex::decode(s) {
+            Ok(h) if h.len() == 32 => hashes.push(h),
+            _ => return Err((StatusCode::BAD_REQUEST, format!("invalid sha256: {s:?}"))),
+        }
+    }
+
+    let found = find_blobs(&state, &hashes).await?;
+
+    let mut res = serde_json::Map::new();
+    for h in &hashes {
+        let sha256_hex = hex::encode(h);
+        let v = match found.get(h).cloned().flatten() {
+            Some(b) => {
+                let ext = MIMETYPE_EXT.get(&b.mimetype.as_str()).unwrap_or(&"");
+                json!({
+                    "url": b.media_url,
+                    "blossom_url": format!("{}/{}{}", config.base_url, sha256_hex, ext),
+                    "type": b.mimetype,
+                    "size": b.size,
+                    "stable": is_stable_copy(&config, &b.media_url),
+                })
+            }
+            None => Value::Null,
+        };
+        res.insert(sha256_hex, v);
+    }
+    Ok(make_response(StatusCode::OK, "application/json",
+            serde_json::to_string(&Value::Object(res)).map_log_err((StatusCode::INTERNAL_SERVER_ERROR, "json error".to_string()))?.as_str(),
+            vec![("Cache-Control", "no-store")]))
 }
 
 // ---------- SSH fallback for blobs missing from local disk ----------
@@ -2729,6 +2897,99 @@ mod put_tests {
             assert_eq!(r.headers()["access-control-allow-origin"], "*");
             assert!(r.headers()[header::LOCATION].to_str().unwrap().ends_with(&format!("/{hash}{ext}")));
         }
+    }
+
+    async fn resolve(config: &Config, state: &State, body: Vec<u8>) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
+        resolve_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Bytes::from(body)).await
+    }
+
+    // a malformed or oversized /resolve request is refused before any database lookup
+    #[tokio::test]
+    async fn resolve_refuses_bad_requests_without_the_database() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, None);
+        let h = sha256_hex(b"blob");
+        for (body, status) in [
+            (b"not json".to_vec(), StatusCode::BAD_REQUEST),
+            (br#"{"hashes": []}"#.to_vec(), StatusCode::BAD_REQUEST),
+            (br#"{"sha256": ["abc"]}"#.to_vec(), StatusCode::BAD_REQUEST),
+            (format!(r#"{{"sha256": ["{}"]}}"#, &h[..62]).into_bytes(), StatusCode::BAD_REQUEST),
+            (format!(r#"{{"sha256": ["{h}.jpg"]}}"#).into_bytes(), StatusCode::BAD_REQUEST),
+            (serde_json::to_vec(&json!({"sha256": vec![h.clone(); RESOLVE_MAX_HASHES + 1]})).unwrap(), StatusCode::BAD_REQUEST),
+            (vec![b' '; RESOLVE_MAX_BODY_BYTES + 1], StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            assert_eq!(resolve(&config, &state, body).await.unwrap_err().0, status);
+        }
+        // nothing asked, nothing looked up
+        let r = resolve(&config, &state, br#"{"sha256": []}"#.to_vec()).await.unwrap();
+        assert_eq!(body_of(r).await, b"{}");
+    }
+
+    // /resolve answers what GET redirects to, null where GET answers 404 (unknown, or every
+    // uploader blocked); GET's answers say how long they may be kept
+    #[tokio::test]
+    async fn db_resolve_answers_as_get_does() {
+        let Some(url) = test_database_url() else { return };
+        let dir = TestDir::new();
+        let config = config(&dir);
+        let state = state(&config, Some(&url));
+        let keys = Keys::generate();
+        let unique = uuid::Uuid::new_v4();
+
+        let mut data = png();
+        data.extend_from_slice(unique.as_bytes());
+        let hash = sha256_hex(&data);
+        let r = put(&config, &state, "upload", headers(Some(&upload_auth(&keys, &hash)), Some(data.len() as u64)), chunked_body(vec![data.clone()])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let unknown = sha256_hex(unique.to_string().as_bytes());
+
+        let r = get_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{hash}.png"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FOUND);
+        let location = r.headers()[header::LOCATION].to_str().unwrap().to_string();
+        // the upload's copy is the local file: kept 5 minutes
+        assert!(location.starts_with(&config.media_server_url));
+        assert_eq!(r.headers()[header::CACHE_CONTROL], LOCAL_REDIRECT_CACHE_CONTROL);
+        let r = get_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{unknown}.png"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r.headers()[header::CACHE_CONTROL], NOT_FOUND_CACHE_CONTROL);
+
+        // from the database (empty cache), then from the cache the first answer filled
+        for _ in 0..2 {
+            let r = resolve(&config, &state, serde_json::to_vec(&json!({"sha256": [hash.to_uppercase(), unknown, hash]})).unwrap()).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json");
+            let v: Value = serde_json::from_slice(&body_of(r).await).unwrap();
+            assert_eq!(v, json!({
+                hash.clone(): {
+                    "url": location,
+                    "blossom_url": format!("https://blossom.example.com/{hash}.png"),
+                    "type": "image/png",
+                    "size": data.len(),
+                    "stable": false,
+                },
+                unknown.clone(): null,
+            }));
+        }
+        state.cache.clear();
+
+        sqlx::query("insert into filterlist (target, target_type, blocked, grp) values ($1, 'pubkey', true, 'csam')")
+            .bind(keys.public_key().to_bytes().to_vec()).execute(&state.membership_pool).await.unwrap();
+        state.cache.clear();
+        let r = resolve(&config, &state, serde_json::to_vec(&json!({"sha256": [hash]})).unwrap()).await.unwrap();
+        let v: Value = serde_json::from_slice(&body_of(r).await).unwrap();
+        assert_eq!(v, json!({hash.clone(): null}));
+        let r = get_handler(headers(None, None), Extension(config.clone()), Extension(state.clone()), Path(format!("{hash}.png"))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // a copy outside our own media server is the lasting one
+    #[test]
+    fn only_a_copy_off_the_media_server_is_stable() {
+        let dir = TestDir::new();
+        let config = config(&dir);
+        assert!(!is_stable_copy(&config, "https://media.example.com/uploads2/a/b/c.png"));
+        assert!(is_stable_copy(&config, "https://r2a.example.com/uploads2/a/b/c.png"));
     }
 
     // /mirror stores only the blob that the url (and with it the authorization's x tag) names

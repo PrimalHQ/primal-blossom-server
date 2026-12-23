@@ -16,6 +16,7 @@ use primal_blossom_server::{
     log,
     get,
     put,
+    post,
     options,
     welcome_page_handler,
     options_handler,
@@ -24,6 +25,7 @@ use primal_blossom_server::{
     put_handler,
     delete_handler,
     get_list_handler,
+    resolve_handler,
     Extension,
     Router,
     Config,
@@ -63,6 +65,9 @@ async fn my_main(config: Config, state: State, cli: Cli) -> anyhow::Result<()> {
 
             let app = Router::new()
                 .route("/", get(welcome_page_handler))
+                // many blobs to their best copy in one request, for backends on the LAN (the front
+                // door does not pass it on); takes precedence over /:path
+                .route("/resolve", post(resolve_handler))
                 .route("/:path", options(options_handler).head(head_handler).get(get_handler).delete(delete_handler))
                 // put_handler takes the body as a stream and enforces the size limits itself
                 // (max_upload_bytes in the config)

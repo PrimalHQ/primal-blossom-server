@@ -95,6 +95,23 @@ GET /<sha256>
 GET /<sha256>.<ext>
 ```
 
+Answers a 302 to the blob's best copy. The redirect may be kept a day
+(`Cache-Control: public, max-age=86400`), or 5 minutes while it points at the first-day local copy on
+the media server; a 404 may be kept a minute.
+
+### Resolving many blobs at once
+```
+POST /resolve
+{"sha256": ["<sha256>", ...]}
+```
+
+For a backend that builds pages with many blobs: one request instead of one redirect per blob for
+each reader. At most 500 hashes. The answer maps each hash (lower-case hex) to `null` where `GET`
+would answer 404 (unknown, or blocked), else to
+`{"url", "blossom_url", "type", "size", "stable"}`: `url` is where `GET` redirects, `blossom_url`
+the blob's address on this server, and `stable` is false while `url` is the first-day local copy,
+which is not to be kept for long. Not meant to be exposed publicly.
+
 ### Listing User Uploads
 ```
 GET /list/<pubkey>
